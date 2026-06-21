@@ -65,3 +65,9 @@ uv run uvicorn app:app --reload
 ```
 
 The application will automatically detect the checkpoint, initialize the OWL-ViT and SAM pipelines on your GPU/CPU, and make the `/process-fabric` API endpoint available for use.
+
+---
+
+## Disclaimer
+
+> **Note:** Artificial Intelligence (AI) was used to design, write, and structure this entire project.
