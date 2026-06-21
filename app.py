@@ -3,7 +3,7 @@ import cv2
 import numpy as np
 from PIL import Image
 import torch
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import StreamingResponse
 from transformers import OwlViTProcessor, OwlViTForObjectDetection
 from segment_anything import sam_model_registry, SamPredictor
@@ -67,13 +67,65 @@ def apply_lab_transfer(base_img: np.ndarray, mask: np.ndarray, target_bgr: np.nd
     img_lab[mask > 0, 2] = target_lab[2]
     return cv2.cvtColor(img_lab, cv2.COLOR_LAB2BGR)
 
+def apply_pattern_transfer(base_img: np.ndarray, mask: np.ndarray, pattern_swatch: np.ndarray, scale: float = 1.0) -> np.ndarray:
+    """
+    Tiles the pattern swatch across the base image area with explicit scale adjustments
+    and maps the original image's luminance shading (creases, depth map) onto the texture.
+    """
+    h, w, _ = base_img.shape
+
+    # Rescale the swatch based on the frontend scale parameter
+    if scale != 1.0 and scale > 0.0:
+        new_w = max(1, int(pattern_swatch.shape[1] * scale))
+        new_h = max(1, int(pattern_swatch.shape[0] * scale))
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+        resized_swatch = cv2.resize(pattern_swatch, (new_w, new_h), interpolation=interp)
+    else:
+        resized_swatch = pattern_swatch
+
+    swat_h, swat_w, _ = resized_swatch.shape
+
+    # 1. Seamlessly tile the rescaled pattern swatch
+    ny = int(np.ceil(h / swat_h))
+    nx = int(np.ceil(w / swat_w))
+    tiled_pattern = cv2.repeat(resized_swatch, ny, nx)[:h, :w]
+
+    # 2. Extract relative luminance structures using CIELAB color space
+    base_lab = cv2.cvtColor(base_img, cv2.COLOR_BGR2LAB)
+    tiled_lab = cv2.cvtColor(tiled_pattern, cv2.COLOR_BGR2LAB)
+
+    orig_l = base_lab[:, :, 0].astype(float)
+    pattern_l = tiled_lab[:, :, 0].astype(float)
+
+    # 3. Compute structural illumination baseline within the specific component mask
+    sofa_pixels = orig_l[mask > 0]
+    if len(sofa_pixels) == 0:
+        return base_img
+    mean_l = np.mean(sofa_pixels)
+
+    # 4. Modulate the pattern brightness by calculating an intensity ratio map
+    # This maps folds, shadows, and contours accurately onto the complex fabric print
+    shading_ratio = orig_l / (mean_l + 1e-5)
+    modulated_l = pattern_l * shading_ratio
+    modulated_l = np.clip(modulated_l, 0, 255).astype(np.uint8)
+
+    # 5. Inject back the modulated illumination map into the patterned canvas
+    tiled_lab[:, :, 0] = modulated_l
+    shaded_pattern = cv2.cvtColor(tiled_lab, cv2.COLOR_LAB2BGR)
+
+    # 6. Splice the localized texture structure into the target canvas
+    output_img = base_img.copy()
+    output_img[mask > 0] = shaded_pattern[mask > 0]
+    return output_img
 
 @app.post("/process-fabric")
 async def process_fabric(
     showroom_file: UploadFile = File(...),
     sofa_swatch_file: UploadFile = File(...),
     scatter_swatch_file: UploadFile = File(None),
-    feet_swatch_file: UploadFile = File(None)
+    feet_swatch_file: UploadFile = File(None),
+    sofa_scale: float = Form(1.0),
+    scatter_scale: float = Form(1.0)
 ):
     if ml_models["sam_predictor"] is None:
         raise HTTPException(status_code=500, detail="SAM model weights not found locally.")
@@ -149,42 +201,33 @@ async def process_fabric(
     if np.sum(master_sofa_mask) == 0:
         raise HTTPException(status_code=422, detail="Automation error: No sofa parts were successfully isolated.")
 
-    # Evaluate fabrics
+    # Core Execution Engine: Blend both solids and pattern textures dynamically
+    output_img = showroom_cv2.copy()
+
+    # 1. Process Main Sofa Frame with scale multiplier
     sofa_analysis = analyze_swatch(sofa_swatch)
-    scatter_analysis = None
+    if sofa_analysis["type"] == "solid":
+        output_img = apply_lab_transfer(output_img, master_sofa_mask, sofa_analysis["bgr"])
+    else:
+        output_img = apply_pattern_transfer(output_img, master_sofa_mask, sofa_swatch, scale=sofa_scale)
+
+    # 2. Process Scatter Cushions with scale multiplier
     if scatter_swatch_file and np.sum(master_scatter_mask) > 0:
         scatter_swatch = bytes_to_cv2(await scatter_swatch_file.read())
         scatter_analysis = analyze_swatch(scatter_swatch)
+        if scatter_analysis["type"] == "solid":
+            output_img = apply_lab_transfer(output_img, master_scatter_mask, scatter_analysis["bgr"])
+        else:
+            output_img = apply_pattern_transfer(output_img, master_scatter_mask, scatter_swatch, scale=scatter_scale)
 
-    feet_analysis = None
+    # 3. Process Feet Structure
     if feet_swatch_file and np.sum(master_feet_mask) > 0:
         feet_swatch = bytes_to_cv2(await feet_swatch_file.read())
         feet_analysis = analyze_swatch(feet_swatch)
-
-    # Route pipeline based on texture flags
-    all_solids = sofa_analysis["type"] == "solid"
-    if scatter_analysis and scatter_analysis["type"] != "solid":
-        all_solids = False
-    if feet_analysis and feet_analysis["type"] != "solid":
-        all_solids = False
-
-    if all_solids:
-        output_img = showroom_cv2.copy()
-        output_img = apply_lab_transfer(output_img, master_sofa_mask, sofa_analysis["bgr"])
-        if scatter_analysis:
-            output_img = apply_lab_transfer(output_img, master_scatter_mask, scatter_analysis["bgr"])
-        if feet_analysis:
+        if feet_analysis["type"] == "solid":
             output_img = apply_lab_transfer(output_img, master_feet_mask, feet_analysis["bgr"])
+        else:
+            output_img = apply_pattern_transfer(output_img, master_feet_mask, feet_swatch, scale=1.0)
 
-        _, encoded_img = cv2.imencode(".jpg", output_img)
-        return StreamingResponse(io.BytesIO(encoded_img.tobytes()), media_type="image/jpeg")
-    else:
-        return {
-            "status": "pattern_detected",
-            "message": "Heavy diffusion required due to pattern textures.",
-            "actions": {
-                "process_sofa_body": "Inpaint using multi-box unified master_sofa_mask",
-                "process_scatter_cushions": "Inpaint using master_scatter_mask" if np.sum(master_scatter_mask) > 0 else "Leave original",
-                "process_sofa_feet": "Inpaint using master_feet_mask" if np.sum(master_feet_mask) > 0 else "Leave original"
-            }
-        }
+    _, encoded_img = cv2.imencode(".jpg", output_img)
+    return StreamingResponse(io.BytesIO(encoded_img.tobytes()), media_type="image/jpeg")
