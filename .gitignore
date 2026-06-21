@@ -26,5 +26,11 @@ node_modules
 # Logs
 /logs/*
 
+# Example / test images
+examples/
+
+# SAM models
+*.pth
+
 # Always include .gitkeep
 !.gitkeep
